@@ -1,0 +1,14 @@
+version: '3.8'
+
+services:
+  imgbed:
+    # 用本地这份 fork 构建，避免拉取上游作者发布的镜像
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cloudflare-imgbed-local:latest
+    ports:
+      - "7658:8080"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
