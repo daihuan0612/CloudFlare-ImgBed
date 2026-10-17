@@ -318,6 +318,29 @@ export async function purgeCDNCache(env, cdnUrl, url, normalizedFolder) {
 // 结束上传：清除缓存，维护索引
 export async function endUpload(context, fileId, metadata) {
     const { env, url } = context;
+    const db = getDatabase(env);
+
+    // 只有文件记录真的写入成功后才更新索引。
+    // 某些渠道（例如 Telegram）在上传成功后如果数据库写入失败，仍会调用 endUpload；
+    // 此时如果直接写索引，就会出现“列表里有文件、点开却 404”的幽灵记录。
+    // KV 是最终一致的，给几次很短的读取重试，避免把刚写入的记录误判为失败。
+    let fileRecord = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            fileRecord = await db.getWithMetadata(fileId);
+        } catch {
+            fileRecord = null;
+        }
+        if (fileRecord) break;
+        if (attempt < 2) {
+            await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)));
+        }
+    }
+
+    if (!fileRecord) {
+        console.error(`Skipping index update: file record not found for ${fileId}`);
+        return;
+    }
 
     // 清除CDN缓存
     const cdnUrl = `https://${url.hostname}/file/${fileId}`;

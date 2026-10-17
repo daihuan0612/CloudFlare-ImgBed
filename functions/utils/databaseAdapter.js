@@ -5,6 +5,59 @@
 
 import { D1Database } from './d1Database.js';
 
+// Cloudflare KV 的 metadata 上限是 1024 字节。超过上限时 kv.put 会失败，
+// 但上传渠道仍可能继续写索引，形成“列表有文件、打开 404”的幽灵记录。
+// 这里只对 KV 适配器做兜底：优先丢弃非必要字段，保证核心文件记录能落库。
+const KV_METADATA_MAX_BYTES = 1000;
+
+function getMetadataByteLength(metadata) {
+    try {
+        return new TextEncoder().encode(JSON.stringify(metadata)).length;
+    } catch {
+        return Number.POSITIVE_INFINITY;
+    }
+}
+
+function fitKvMetadata(metadata) {
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+        return metadata;
+    }
+
+    const originalSize = getMetadataByteLength(metadata);
+    const fitted = { ...metadata };
+    const optionalFields = [
+        'UploadAddress',
+        'UploadIP',
+        'Tags',
+        'Width',
+        'Height',
+        'FileSizeBytes',
+        'Label',
+        'ChannelName',
+    ];
+
+    // 先丢非必要字段；FileName / FileType / Directory / Channel / TgFileId 等保留。
+    for (const field of optionalFields) {
+        if (getMetadataByteLength(fitted) <= KV_METADATA_MAX_BYTES) break;
+        delete fitted[field];
+    }
+
+    // 仍然超限时，缩短长字符串（主要防御异常长的文件名/地址），但保留前 128 字符。
+    for (const key of Object.keys(fitted)) {
+        if (getMetadataByteLength(fitted) <= KV_METADATA_MAX_BYTES) break;
+        if (typeof fitted[key] === 'string' && fitted[key].length > 128) {
+            fitted[key] = fitted[key].slice(0, 128);
+        }
+    }
+
+    const fittedSize = getMetadataByteLength(fitted);
+    if (fittedSize < originalSize) {
+        console.warn(`KV metadata trimmed from ${originalSize} to ${fittedSize} bytes`);
+    }
+
+    return fitted;
+}
+
 /**
  * 创建数据库适配器
  * @param {Object} env - 环境变量
@@ -36,6 +89,12 @@ class KVAdapter {
     // 直接代理到KV的方法
     async put(key, value, options) {
         options = options || {};
+        if (options.metadata && typeof options.metadata === 'object') {
+            options = {
+                ...options,
+                metadata: fitKvMetadata(options.metadata),
+            };
+        }
         return await this.kv.put(key, value, options);
     }
 
