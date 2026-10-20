@@ -129,6 +129,34 @@ export async function validateAdminRequest(env, request) {
 }
 
 /**
+ * 校验“读取文件用的管理员身份”（仅用于 /file 的 ?from=admin 预览）。
+ *
+ * 管理后台的缩略图、预览、下载走的是浏览器直接请求（<img>/<video>/window.open/<a download>），
+ * 这些请求无法携带 X-Admin-Tab 自定义头，所以这里只要求有效的 admin_session Cookie；
+ * 如果请求确实带了 tab 头，仍然要求它匹配。
+ *
+ * ⚠️ 只给文件读取用。管理 API、上传、WebDAV 必须继续用 validateAdminRequest。
+ * @param {Object} env
+ * @param {Request} request
+ * @returns {Promise<boolean>}
+ */
+export async function validateAdminFileAccess(env, request) {
+    const cookieHeader = request.headers.get('Cookie') || '';
+    if (!/(?:^|;\s*)admin_session=/.test(cookieHeader)) {
+        return false;
+    }
+    const sessionResult = await validateSession(env, request, 'admin');
+    if (!sessionResult.valid) {
+        return false;
+    }
+    const headerToken = request.headers.get('X-Admin-Tab') || '';
+    if (headerToken) {
+        return validateAdminTab(request, sessionResult.session);
+    }
+    return true;
+}
+
+/**
  * 验证任意有效会话（不限 authType，用于 sessionCheck 接口）
  * 管理会话必须额外通过标签页令牌校验；不通过时回退到用户会话。
  * @param {Object} env - 环境变量

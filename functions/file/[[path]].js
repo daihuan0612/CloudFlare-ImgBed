@@ -11,7 +11,7 @@ import {
 } from './fileTools';
 import { getDatabase } from '../utils/databaseAdapter.js';
 import { authenticate, AUTH_SCOPE } from '../utils/auth/authCore.js';
-import { validateAdminRequest } from '../utils/auth/sessionManager.js';
+import { validateAdminRequest, validateAdminFileAccess } from '../utils/auth/sessionManager.js';
 import {
     resolveDiscordCredentials,
     resolveHuggingFaceCredentials,
@@ -44,10 +44,15 @@ function isPublicFile(fileId) {
 
 // 管理端 Cookie 必须同时带当前标签页的 X-Admin-Tab；
 // API Token / WebDAV 内部 Token 没有 admin_session Cookie，不受影响。
-async function isAdminAuthorized(context, result) {
+// allowTabless 只给 ?from=admin 预览用：浏览器直接请求图片/下载带不了自定义头，
+// 那种请求只要 admin_session 有效就放行（带了 tab 头仍然要匹配）。
+async function isAdminAuthorized(context, result, { allowTabless = false } = {}) {
     if (!result?.authorized) return false;
     const cookieHeader = context.request.headers.get('Cookie') || '';
     if (!/(?:^|;\s*)admin_session=/.test(cookieHeader)) return true;
+    if (allowTabless) {
+        return validateAdminFileAccess(context.env, context.request);
+    }
     return validateAdminRequest(context.env, context.request);
 }
 
@@ -308,7 +313,7 @@ async function buildFileAccessContext(context) {
             requiredPermission: 'manage',
             authScope: AUTH_SCOPE.ADMIN,
         });
-        fileAccess.adminAuthResult = await isAdminAuthorized(context, result)
+        fileAccess.adminAuthResult = await isAdminAuthorized(context, result, { allowTabless: true })
             ? result
             : { authorized: false, authType: null };
     }
