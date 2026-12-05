@@ -25,6 +25,11 @@ function fitKvMetadata(metadata) {
 
     const originalSize = getMetadataByteLength(metadata);
     const fitted = { ...metadata };
+
+    // 只丢「纯展示」字段。Label / ListType / Directory / Channel / ChannelName / TgFileId
+    // 属于安全与一致性语义，绝不能裁：
+    //   - Label 没了，fileTools.returnWithCheck 就不再判 adult，被屏蔽的图会直接对外可见；
+    //   - ChannelName 没了，索引里的渠道容量统计会失真。
     const optionalFields = [
         'UploadAddress',
         'UploadIP',
@@ -32,19 +37,22 @@ function fitKvMetadata(metadata) {
         'Width',
         'Height',
         'FileSizeBytes',
-        'Label',
-        'ChannelName',
     ];
 
-    // 先丢非必要字段；FileName / FileType / Directory / Channel / TgFileId 等保留。
+    // 先丢非必要字段；FileName / FileType / ListType / Directory / Label / Channel 等保留。
     for (const field of optionalFields) {
         if (getMetadataByteLength(fitted) <= KV_METADATA_MAX_BYTES) break;
         delete fitted[field];
     }
 
+    const protectedFields = new Set([
+        'Label', 'ListType', 'Directory', 'Channel', 'ChannelName', 'FileType', 'FileName',
+    ]);
+
     // 仍然超限时，缩短长字符串（主要防御异常长的文件名/地址），但保留前 128 字符。
     for (const key of Object.keys(fitted)) {
         if (getMetadataByteLength(fitted) <= KV_METADATA_MAX_BYTES) break;
+        if (protectedFields.has(key)) continue;
         if (typeof fitted[key] === 'string' && fitted[key].length > 128) {
             fitted[key] = fitted[key].slice(0, 128);
         }

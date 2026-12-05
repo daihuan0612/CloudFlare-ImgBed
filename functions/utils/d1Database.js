@@ -186,8 +186,15 @@ D1Database.prototype.listSettings = function(options) {
         params.push(prefix + '%');
     }
     
-    query += ' ORDER BY key LIMIT ?';
-    params.push(limit);
+    // 支持 cursor 分页（游标即 OFFSET）。原来既没有 cursor 也没有 list_complete，
+    // 调用方（destroySessionsByAuthType）以为一次就取完了，结果只清掉前 1000 个会话，
+    // 改密码/重置后其余旧会话仍然有效。
+    var offset = parseInt(options.cursor, 10);
+    if (!isFinite(offset) || offset < 0) offset = 0;
+
+    query += ' ORDER BY key LIMIT ? OFFSET ?';
+    // 多取一条用于判断是否还有下一页
+    params.push(limit + 1, offset);
     
     var stmt = this.db.prepare(query);
     if (params.length > 0) {
@@ -195,6 +202,8 @@ D1Database.prototype.listSettings = function(options) {
     }
     return stmt.all().then(function(response) {
         var results = response.results || [];
+        var hasMore = results.length > limit;
+        if (hasMore) results = results.slice(0, limit);
         var keys = results.map(function(row) {
             return {
                 name: row.key,
@@ -202,7 +211,11 @@ D1Database.prototype.listSettings = function(options) {
             };
         });
 
-        return { keys: keys };
+        return {
+            keys: keys,
+            cursor: hasMore ? String(offset + limit) : null,
+            list_complete: !hasMore
+        };
     });
 };
 

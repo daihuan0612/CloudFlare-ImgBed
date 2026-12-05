@@ -27,7 +27,10 @@ export async function onRequest(context) {
     let channel = url.searchParams.get('channel') || '';
     let listType = url.searchParams.get('listType') || '';
     let accessStatus = url.searchParams.get('accessStatus') || '';
-    let action = url.searchParams.get('action') || '';
+    // action 统一小写：中间件鉴权时已经 toLowerCase() 再判（rebuild/merge-operations/delete-operations
+    // 会提权到 manage），这里不一致的话 `?action=REBUILD` 会被放行却进不了任何分支，
+    // 静默走默认的 readIndex，重建/合并根本没执行也不报错。
+    let action = (url.searchParams.get('action') || '').toLowerCase();
     let includeTags = url.searchParams.get('includeTags') || '';
     let excludeTags = url.searchParams.get('excludeTags') || '';
     let label = url.searchParams.get('label') || '';

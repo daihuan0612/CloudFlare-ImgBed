@@ -11,3 +11,16 @@ node_modules
 .vscode/
 .claude/
 .agents/
+
+# 本地笔记 / 临时文件，不进仓库
+接手文档*.md
+交接文档*.md
+交接说明*.md
+HANDOVER*.md
+_backups/
+_shots/
+review-*.md
+_tmp_*
+_review_tmp/
+AGENTS.md
+CloudFlare-ImgBed_红线说明.md

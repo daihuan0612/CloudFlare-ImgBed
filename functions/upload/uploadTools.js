@@ -111,7 +111,13 @@ export async function getIPAddress(env, ip, securityConfig = null) {
 
 // 处理文件名中的特殊字符
 export function sanitizeFileName(fileName) {
-    fileName = decodeURIComponent(fileName);
+    // 非法百分号编码（如 a%zz.png）会让 decodeURIComponent 直接抛错，
+    // 原来是整个上传返回 500，用户看到的是“上传失败”而不是文件名的问题。
+    try {
+        fileName = decodeURIComponent(fileName);
+    } catch {
+        // 解码失败就按原始字符串继续处理
+    }
     fileName = fileName.split('/').pop();
 
     const unsafeCharsRe = /[\\\/:\*\?"'<>\| \(\)\[\]\{\}#%\^`~;@&=\+\$,]/g;
@@ -409,14 +415,17 @@ export async function buildUniqueFileId(context, fileName, fileType = 'applicati
     } else if (nameType === 'origin') {
         baseId = normalizedFolder ? `${normalizedFolder}/${fileName}` : fileName;
     } else if (nameType === 'short') {
-        // 对于短链接，直接在循环中生成不重复的ID
-        while (true) {
+        // 对于短链接，直接在循环中生成不重复的ID。
+        // 原来是 while (true)：碰撞或存储层异常时会把请求挂到 Workers 超时，这里加次数上限。
+        const MAX_SHORT_ID_ATTEMPTS = 100;
+        for (let attempt = 0; attempt < MAX_SHORT_ID_ATTEMPTS; attempt++) {
             const shortId = generateShortId(8);
             const testFullId = normalizedFolder ? `${normalizedFolder}/${shortId}.${fileExt}` : `${shortId}.${fileExt}`;
             if (await db.get(testFullId) === null) {
                 return testFullId;
             }
         }
+        throw new Error(`Failed to generate a unique short id after ${MAX_SHORT_ID_ATTEMPTS} attempts`);
     } else {
         baseId = normalizedFolder ? `${normalizedFolder}/${unique_index}_${fileName}` : `${unique_index}_${fileName}`;
     }
@@ -437,8 +446,11 @@ export async function buildUniqueFileId(context, fileName, fileType = 'applicati
                 `${normalizedFolder}/${baseName}(${counter}).${fileExt}` :
                 `${baseName}(${counter}).${fileExt}`;
         } else if (nameType === 'origin') {
-            const nameWithoutExt = fileName.substring(0, fileName.lastIndexOf('.'));
-            const ext = fileName.substring(fileName.lastIndexOf('.'));
+            // 无扩展名时 lastIndexOf('.') 是 -1：原来的 substring(0,-1) / substring(-1)
+            // 会截掉末字符、把整串当扩展名，生成 "name(" 这种畸形文件名。
+            const lastDot = fileName.lastIndexOf('.');
+            const nameWithoutExt = lastDot > 0 ? fileName.substring(0, lastDot) : fileName;
+            const ext = lastDot > 0 ? fileName.substring(lastDot) : '';
             duplicateId = normalizedFolder ?
                 `${normalizedFolder}/${nameWithoutExt}(${counter})${ext}` :
                 `${nameWithoutExt}(${counter})${ext}`;

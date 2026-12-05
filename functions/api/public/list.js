@@ -120,10 +120,11 @@ async function getPublicFileList(context, url, dir, recursive) {
     await cache.put(cacheKey, new Response(JSON.stringify(cacheData), {
         headers: {
             "Content-Type": "application/json",
+            // Cache API 的 put() 只有两个参数，第三参 { expirationTtl } 会被静默忽略，
+            // 缓存实际永不过期；过期时间必须写在响应头里。
+            "Cache-Control": "public, max-age=86400",
         }
-    }), {
-        expirationTtl: 24 * 60 * 60
-    });
+    }));
 
     cacheData.fromCache = false;
     return cacheData;
@@ -170,7 +171,9 @@ export async function onRequest(context) {
         let dir = url.searchParams.get('dir') || '';
         let search = url.searchParams.get('search') || '';
         if (search) {
-            search = decodeURIComponent(search).trim().toLowerCase();
+            // searchParams.get() 已经解过一次码，这里不能再 decodeURIComponent：
+            // 搜索词里含 % 时会抛 URIError，整个接口变成 500。
+            search = search.trim().toLowerCase();
         }
 
         // 获取高级搜索参数
@@ -256,7 +259,10 @@ export async function onRequest(context) {
         return new Response(JSON.stringify({
             files: safeFiles,
             directories: filteredDirectories,
-            totalCount: (search || fileType) ? filteredTotalCount : cachedData.totalCount,
+            // totalCount 必须是「过滤后、分页前」的条数：
+            // 原实现在没有 search/type 时直接返回缓存里的全量值，而 files 已经 slice 过，
+            // 前端按它算页码会算出一堆不存在的页。
+            totalCount: filteredTotalCount,
             returnedCount: safeFiles.length,
             allowedDirs: allowedDirs, // 返回允许的目录列表供前端使用
             fromCache: cachedData.fromCache,
@@ -266,9 +272,9 @@ export async function onRequest(context) {
 
     } catch (error) {
         console.error('Error in public list API:', error);
+        // 不再把 error.message 回给公网：内部错误信息（表名 / 键名 / 堆栈片段）不该外泄
         return new Response(JSON.stringify({
-            error: 'Internal server error',
-            message: error.message
+            error: 'Internal server error'
         }), {
             status: 500,
             headers: { 'Content-Type': 'application/json', ...corsHeaders }

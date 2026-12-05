@@ -65,12 +65,25 @@ async function webdavSecurity(context) {
     // MOVE/COPY 的目标路径也要检查，防止把文件挪到内部键上
     const destination = request.headers.get('Destination');
     if (destination) {
+        let destinationPathname;
         try {
-            if (isReservedPath(new URL(destination).pathname)) {
-                return new Response('Forbidden', { status: 403 });
-            }
+            // RFC 4918 允许绝对 URI，但部分客户端只发相对路径（"/dav/other.txt" 或 "other.txt"）。
+            // 原来直接 new URL(destination) 会抛错，把合法的 MOVE/COPY 变成 400。
+            destinationPathname = new URL(destination, request.url).pathname;
         } catch {
             return new Response('Invalid Destination header', { status: 400 });
+        }
+
+        // 保留键检查按“实际落库键”判：原样一次 + 解码一次，双重编码（%25manage@）也拦得住
+        let decodedPathname = destinationPathname;
+        try {
+            decodedPathname = decodeURIComponent(destinationPathname);
+        } catch {
+            // 解码失败就用原值
+        }
+
+        if (isReservedPath(destinationPathname) || isReservedPath(decodedPathname)) {
+            return new Response('Forbidden', { status: 403 });
         }
     }
 

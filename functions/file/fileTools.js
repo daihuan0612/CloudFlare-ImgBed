@@ -14,7 +14,12 @@ export function isDomainAllowed(context) {
                 domains.push(url.hostname);// 把自身域名加入白名单
 
                 let isAllowed = domains.some(domain => {
-                    let domainPattern = new RegExp(`(^|\\.)${domain.replace('.', '\\.')}$`); // Escape dot in domain
+                    const target = String(domain).trim();
+                    if (!target) return false;
+                    // 全量转义正则元字符：原实现只 replace('.', '\\.')，只换掉第一个点，
+                    // 其余的点仍是“任意字符”，配置里的 * + ? ( ) [ ] 也会被当正则。
+                    const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    const domainPattern = new RegExp(`(^|\\.)${escaped}$`);
                     return domainPattern.test(refererUrl.hostname);
                 });
 
@@ -112,6 +117,13 @@ export function handleHeadRequest(headers, etag = null) {
 }
 
 export async function getFileContent(request, targetUrl, max_retries = 2) {
+    // 只允许 GET / HEAD：原实现把 request.method 原样转发给上游（POST/PUT/DELETE 也会照发），
+    // 一旦将来有新分支让 targetUrl 可被控制，就是带写副作用的 SSRF。
+    const method = String(request.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+        return new Response('Method Not Allowed', { status: 405, headers: { 'Allow': 'GET, HEAD' } });
+    }
+
     // 只转发与文件读取相关的头，绝不把本站 Cookie/Authorization 带给上游
     const forwardedHeaders = new Headers();
     for (const name of ['range', 'if-range', 'if-none-match', 'if-modified-since', 'accept', 'accept-language']) {
@@ -123,7 +135,7 @@ export async function getFileContent(request, targetUrl, max_retries = 2) {
     while (retries <= max_retries) {
         try {
             const response = await fetch(targetUrl, {
-                method: request.method,
+                method,
                 headers: forwardedHeaders,
             });
             if (response.ok || response.status === 304) {

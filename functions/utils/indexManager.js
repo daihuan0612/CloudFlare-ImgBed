@@ -338,8 +338,16 @@ export async function mergeOperationsToIndex(context, options = {}) {
         // 按时间戳排序操作，确保按正确顺序应用
         operations.sort((a, b) => a.timestamp - b.timestamp);
 
-        // 创建索引的副本进行操作
-        const workingIndex = currentIndex;
+        // 创建索引的浅拷贝（files 与 metadata 逐条深拷贝）：
+        // 原实现直接把 currentIndex 当工作副本改写，保存失败时内存态已被改脏，
+        // 并发两个 merge 也会互相看到对方的部分修改。
+        const workingIndex = {
+            ...currentIndex,
+            files: (currentIndex.files || []).map(file => ({
+                ...file,
+                metadata: file && file.metadata ? { ...file.metadata } : file?.metadata,
+            })),
+        };
         let operationsProcessed = 0;
         let addedCount = 0;
         let removedCount = 0;
@@ -429,19 +437,31 @@ export async function mergeOperationsToIndex(context, options = {}) {
             await cleanupOperations(context, processedOperationIds);
         }
 
-        // 如果未处理完所有操作，调用 merge-operations API 递归处理
+        // 仍有剩余操作：不再通过 HTTP 自调用（原实现 `new Headers(request.headers)` 复制原始头，
+        // 不带 Cookie 的匿名/公开请求必然 401，导致操作永远合并不完、索引持续积压）。
+        // 改为在后台继续处理下一批（有上限，避免无限递归），本次按“已处理一批”返回成功，
+        // 调用方可以拿到部分更新后的索引，不会因为 success:false 把公开图库变成空白。
         if (!isALLOperations) {
-            console.log('There are remaining operations, will process them in subsequent calls.');
+            const depth = options._depth || 0;
+            console.log(`There are remaining operations, will process them in background (depth=${depth}).`);
 
-            const headers = new Headers(request.headers);
-            const originUrl = new URL(request.url);
-            const mergeUrl = `${originUrl.protocol}//${originUrl.host}/api/manage/list?action=merge-operations`;
-
-            await fetch(mergeUrl, { method: 'GET', headers });
+            if (typeof context.waitUntil === 'function' && depth < 3) {
+                context.waitUntil(
+                    mergeOperationsToIndex(context, { ...options, _depth: depth + 1 })
+                        .catch(err => console.error('Background operations merge failed:', err))
+                );
+            }
 
             return {
-                success: false,
-                error: 'There are remaining operations, will process them in subsequent calls.'
+                success: true,
+                partial: true,
+                processedOperations: operationsProcessed,
+                addedCount,
+                updatedCount,
+                removedCount,
+                movedCount,
+                totalFiles: workingIndex.totalCount,
+                message: 'Remaining operations will be processed in background'
             };
         }
 
@@ -1479,10 +1499,17 @@ function applyBatchAddOperation(index, data) {
         } else {
             // 添加新文件
             insertFileInOrder(index.files, fileItem);
-            // 更新映射
-            index.files.forEach((file, idx) => {
-                existingFilesMap.set(file.id, idx);
-            });
+            // 增量更新映射：只刷新插入点之后的下标。
+            // 原实现每插一条就全量 forEach 重建，批量 N 条是 O(N²)。
+            const insertedIndex = index.files.indexOf(fileItem);
+            if (insertedIndex >= 0) {
+                for (let i = insertedIndex; i < index.files.length; i++) {
+                    const item = index.files[i];
+                    if (item && item.id !== undefined) {
+                        existingFilesMap.set(item.id, i);
+                    }
+                }
+            }
             
             addedCount++;
         }
@@ -1634,33 +1661,40 @@ export async function deleteAllOperations(context) {
         
         console.log(`Found ${totalFound} atomic operations to delete`);
 
-        // 限制单次删除的数量
+        // 限制单次删除的数量，循环删完为止。
+        // 原实现删完第一批后通过 HTTP 自调用递归删除：① 复制 request 头，无 Cookie 的调用方必然 401，
+        // 残留操作永远删不掉；② cleanupOperations 出错时返回 undefined，访问 .errorCount 直接 TypeError。
         const MAX_DELETE_BATCH = 40;
-        const toDeleteOperationIds = allOperationIds.slice(0, MAX_DELETE_BATCH);
-   
-        // 批量删除原子操作
-        const cleanupResult = await cleanupOperations(context, toDeleteOperationIds);
+        let deletedCount = 0;
+        let errorCount = 0;
 
-        // 剩余未删除的操作，调用 delete-operations API 进行递归删除
-        if (allOperationIds.length > MAX_DELETE_BATCH || cleanupResult.errorCount > 0) {
-            console.warn(`Too many operations (${allOperationIds.length}), only deleting first ${cleanupResult.deletedCount}. The remaining operations will be deleted in subsequent calls.`);
-            // 复制请求头，用于鉴权
-            const headers = new Headers(request.headers);
+        for (let i = 0; i < allOperationIds.length; i += MAX_DELETE_BATCH) {
+            const batch = allOperationIds.slice(i, i + MAX_DELETE_BATCH);
+            const cleanupResult = await cleanupOperations(context, batch);
 
-            const originUrl = new URL(request.url);
-            const deleteUrl = `${originUrl.protocol}//${originUrl.host}/api/manage/list?action=delete-operations`
-            
-            await fetch(deleteUrl, {
-                method: 'GET',
-                headers: headers
-            });
-
-        } else {
-            console.log(`Delete all operations completed`);
+            deletedCount += cleanupResult && typeof cleanupResult.deletedCount === 'number'
+                ? cleanupResult.deletedCount
+                : batch.length;
+            errorCount += cleanupResult && typeof cleanupResult.errorCount === 'number'
+                ? cleanupResult.errorCount
+                : 0;
         }
+
+        console.log(`Delete all operations completed: deleted=${deletedCount}, errors=${errorCount}, totalFound=${totalFound}`);
+
+        return {
+            success: errorCount === 0,
+            deletedCount,
+            errorCount,
+            totalFound
+        };
 
     } catch (error) {
         console.error('Error deleting all operations:', error);
+        return {
+            success: false,
+            error: error.message
+        };
     }
 }
 
@@ -1929,15 +1963,17 @@ async function saveChunkedIndex(context, index) {
             chunkSize: chunkSize
         };
         
-        await db.put(INDEX_META_KEY, JSON.stringify(metadata));
-        
-        // 保存各个分块
+        // 先写全部分块，最后写 meta。
+        // 原实现先写 meta：中途失败时 meta 已经指向尚未写入的分块，加载侧又会静默补空数组，
+        // 结果就是索引“看起来还在、内容却消失”。现在的失败模式是 meta 仍是旧版本（自洽）。
         const savePromises = chunks.map((chunk, chunkId) => {
             const chunkKey = `${INDEX_KEY}_${chunkId}`;
             return db.put(chunkKey, JSON.stringify(chunk));
         });
         
         await Promise.all(savePromises);
+
+        await db.put(INDEX_META_KEY, JSON.stringify(metadata));
         
         console.log(`Saved chunked index: ${chunks.length} chunks, ${files.length} total files, ${totalSizeMB.toFixed(2)} MB`);
         return true;
@@ -1973,10 +2009,12 @@ async function loadChunkedIndex(context) {
             const chunkKey = `${INDEX_KEY}_${chunkId}`;
             loadPromises.push(
                 db.get(chunkKey).then(chunkStr => {
-                    if (chunkStr) {
-                        return JSON.parse(chunkStr);
+                    if (!chunkStr) {
+                        // 分块缺失 = 索引不完整，必须报错让上层触发重建；
+                        // 静默返回空数组会让“文件还在、索引里却没有”悄悄发生。
+                        throw new Error(`Index chunk ${chunkId} missing`);
                     }
-                    return [];
+                    return JSON.parse(chunkStr);
                 })
             );
         }

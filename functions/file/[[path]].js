@@ -241,7 +241,10 @@ export async function onRequest(context) {  // Contents of context object
         let TgFileID = ''; // Tg的file_id
 
         if (imgRecord.metadata?.Channel === 'Telegram') {
-            TgFileID = fileId.split('.')[0]; // id为file_id + ext
+            // 只去掉最后一个扩展名：原来用 split('.')[0]，文件名主干带点时（my.photo.jpg）
+            // 会把 file_id 截断成 "my"，取图必然失败。
+            const lastDot = fileId.lastIndexOf('.');
+            TgFileID = lastDot > 0 ? fileId.slice(0, lastDot) : fileId;
         } else if (imgRecord.metadata?.Channel === 'TelegramNew') {
             // 检查是否为分片文件
             if (imgRecord.metadata?.IsChunked === true) {
@@ -269,7 +272,8 @@ export async function onRequest(context) {  // Contents of context object
         const fileDomain = TgProxyUrl ? `https://${TgProxyUrl}` : 'https://api.telegram.org';
         targetUrl = `${fileDomain}/file/bot${TgBotToken}/${filePath}`;
     } else {
-        targetUrl = 'https://telegra.ph/' + url.pathname + url.search;
+        // 只转发路径，不转发查询串：原来的 `+ url.search` 会把 authCode 之类的凭据一起发给第三方。
+        targetUrl = 'https://telegra.ph/' + url.pathname;
     }
 
     try {
@@ -332,6 +336,41 @@ function getChunkedFileCacheControl(context) {
 }
 
 
+// 统一解析 Range 头。
+// 支持 "bytes=a-b" 与后缀形式 "bytes=-N"（取最后 N 字节）；
+// end 超界按 RFC 7233 截断到末尾，而不是直接 416。
+// 返回 null = 没有 Range；{ invalid: true } = 该按 416 处理；否则 { start, end }。
+function parseRangeHeader(rangeHeader, totalSize) {
+    if (!rangeHeader) return null;
+
+    const matched = /^bytes=(\d*)-(\d*)\s*$/.exec(String(rangeHeader).trim());
+    if (!matched) return { invalid: true };
+
+    const startRaw = matched[1];
+    const endRaw = matched[2];
+    if (startRaw === '' && endRaw === '') return { invalid: true };
+
+    const size = Number(totalSize);
+    if (!Number.isFinite(size) || size <= 0) return { invalid: true };
+
+    // 后缀形式 bytes=-N
+    if (startRaw === '') {
+        const suffixLength = parseInt(endRaw, 10);
+        if (!Number.isFinite(suffixLength) || suffixLength <= 0) return { invalid: true };
+        return { start: Math.max(0, size - suffixLength), end: size - 1 };
+    }
+
+    const start = parseInt(startRaw, 10);
+    if (!Number.isFinite(start)) return { invalid: true };
+
+    let end = endRaw === '' ? size - 1 : parseInt(endRaw, 10);
+    if (!Number.isFinite(end)) return { invalid: true };
+    if (end > size - 1) end = size - 1;
+
+    if (start >= size || start > end) return { invalid: true };
+    return { start, end };
+}
+
 // 处理 Telegram 渠道分片文件读取
 async function handleTelegramChunkedFile(context, imgRecord, encodedFileName, fileType) {
     const { env, request, url, Referer } = context;
@@ -374,7 +413,10 @@ async function handleTelegramChunkedFile(context, imgRecord, encodedFileName, fi
     headers.set('Content-Length', totalSize.toString());
 
     // 添加ETag支持
-    const etag = `"${metadata.TimeStamp || Date.now()}-${totalSize}"`;
+    // ETag 必须稳定：TimeStamp 缺失时退回「分片数 + 总长度」，不能再拿 Date.now() 兜底，
+    // 否则每次请求都换 ETag，If-None-Match 永不命中、分片大文件每次全量回源。
+    const etagSeed = metadata.TimeStamp || `${chunks.length}-${totalSize}`;
+    const etag = `"${etagSeed}-${totalSize}"`;
     headers.set('ETag', etag);
 
     // 检查If-None-Match头（304缓存）
@@ -397,16 +439,17 @@ async function handleTelegramChunkedFile(context, imgRecord, encodedFileName, fi
     let isRangeRequest = false;
 
     if (range) {
-        const matches = range.match(/bytes=(\d+)-(\d*)/);
-        if (matches) {
-            rangeStart = parseInt(matches[1]);
-            rangeEnd = matches[2] ? parseInt(matches[2]) : totalSize - 1;
+        const parsedRange = parseRangeHeader(range, totalSize);
+        if (parsedRange && parsedRange.invalid) {
+            return new Response('Range Not Satisfiable', {
+                status: 416,
+                headers: { 'Content-Range': `bytes */${totalSize}` }
+            });
+        }
+        if (parsedRange) {
+            rangeStart = parsedRange.start;
+            rangeEnd = parsedRange.end;
             isRangeRequest = true;
-
-            // 验证范围有效性
-            if (rangeStart >= totalSize || rangeEnd >= totalSize || rangeStart > rangeEnd) {
-                return new Response('Range Not Satisfiable', { status: 416 });
-            }
         }
     }
 
@@ -569,7 +612,10 @@ async function handleDiscordChunkedFile(context, imgRecord, encodedFileName, fil
     headers.set('Content-Length', totalSize.toString());
 
     // 添加ETag支持
-    const etag = `"${metadata.TimeStamp || Date.now()}-${totalSize}"`;
+    // ETag 必须稳定：TimeStamp 缺失时退回「分片数 + 总长度」，不能再拿 Date.now() 兜底，
+    // 否则每次请求都换 ETag，If-None-Match 永不命中、分片大文件每次全量回源。
+    const etagSeed = metadata.TimeStamp || `${chunks.length}-${totalSize}`;
+    const etag = `"${etagSeed}-${totalSize}"`;
     headers.set('ETag', etag);
 
     // 检查If-None-Match头（304缓存）
@@ -592,16 +638,17 @@ async function handleDiscordChunkedFile(context, imgRecord, encodedFileName, fil
     let isRangeRequest = false;
 
     if (range) {
-        const matches = range.match(/bytes=(\d+)-(\d*)/);
-        if (matches) {
-            rangeStart = parseInt(matches[1]);
-            rangeEnd = matches[2] ? parseInt(matches[2]) : totalSize - 1;
+        const parsedRange = parseRangeHeader(range, totalSize);
+        if (parsedRange && parsedRange.invalid) {
+            return new Response('Range Not Satisfiable', {
+                status: 416,
+                headers: { 'Content-Range': `bytes */${totalSize}` }
+            });
+        }
+        if (parsedRange) {
+            rangeStart = parsedRange.start;
+            rangeEnd = parsedRange.end;
             isRangeRequest = true;
-
-            // 验证范围有效性
-            if (rangeStart >= totalSize || rangeEnd >= totalSize || rangeStart > rangeEnd) {
-                return new Response('Range Not Satisfiable', { status: 416 });
-            }
         }
     }
 
@@ -749,22 +796,28 @@ async function handleR2File(context, fileId, encodedFileName, fileType) {
         let object;
 
         if (range) {
-            // 处理Range请求
-            const matches = range.match(/bytes=(\d+)-(\d*)/);
-            if (matches) {
-                const start = parseInt(matches[1]);
-                const end = matches[2] ? parseInt(matches[2]) : undefined;
+            // 先取对象大小：后缀 Range（bytes=-N）和「end 超界按 RFC 截断」都得靠它
+            const head = await R2DataBase.head(fileId);
+            const totalSizeForRange = head ? head.size : undefined;
+            const parsedRange = totalSizeForRange !== undefined
+                ? parseRangeHeader(range, totalSizeForRange)
+                : null;
 
-                const rangeOptions = {
+            if (parsedRange && parsedRange.invalid) {
+                return new Response('Range Not Satisfiable', {
+                    status: 416,
+                    headers: { 'Content-Range': `bytes */${totalSizeForRange}` }
+                });
+            }
+
+            if (parsedRange) {
+                // 原实现直接算 end - start + 1，start > end 时长度是负数，R2 抛错又被外层吞成 500
+                object = await R2DataBase.get(fileId, {
                     range: {
-                        offset: start
+                        offset: parsedRange.start,
+                        length: parsedRange.end - parsedRange.start + 1
                     }
-                };
-                if (end !== undefined) {
-                    rangeOptions.range.length = end - start + 1;
-                }
-
-                object = await R2DataBase.get(fileId, rangeOptions);
+                });
             } else {
                 object = await R2DataBase.get(fileId);
             }
@@ -938,13 +991,22 @@ async function handleS3FileViaAPI(context, metadata, encodedFileName, fileType) 
         }
 
         // 返回响应，支持流式传输
-        const statusCode = range ? 206 : 200; // Range请求返回206 Partial Content
+        // 只有上游真的给了 Content-Range 才是部分内容；S3 对不合法 Range 会回 200 或 416，
+        // 原来“带 Range 就回 206”会让客户端拿 206 + 完整 body 去按范围解析。
+        const statusCode = range && response.ContentRange ? 206 : 200;
         return new Response(response.Body, {
             status: statusCode,
             headers
         });
 
     } catch (error) {
+        const errorName = String(error?.name || error?.Code || error?.code || '');
+        if (/NoSuchKey|NotFound|404/i.test(errorName)) {
+            return new Response('Error: File not found', { status: 404 });
+        }
+        if (/InvalidRange|RequestedRangeNotSatisfiable|416/i.test(errorName)) {
+            return new Response('Range Not Satisfiable', { status: 416 });
+        }
         console.error('Failed to fetch from S3:', error);
         return new Response('Internal Server Error', { status: 500 });
     }

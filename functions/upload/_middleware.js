@@ -81,10 +81,16 @@ async function readJsonUploadFolder(request, forceJson = false) {
     }
 }
 
-async function readMultipartFileName(request) {
+// 读取 multipart 里出现的**所有**文件名（不只第一个）。
+// 原实现只取第一个 filename= 就判定落盘目录，而上传处理器真正写入的是 formData.get('file')：
+// 攻击者可以让第一个 filename 指向普通目录（校验通过），真正的 file 字段指向「导航站备份」。
+// 因此这里收集全部文件名，由调用方要求“恰好一个”且不得落在私有目录。
+const MULTIPART_SCAN_LIMIT = 524288; // 512 KB
+
+async function readMultipartFileNames(request) {
     const contentType = (request.headers.get('Content-Type') || '').toLowerCase();
     if (!contentType.includes('multipart/form-data') || !request.body) {
-        return null;
+        return { names: [], complete: false };
     }
 
     let reader = null;
@@ -94,27 +100,35 @@ async function readMultipartFileName(request) {
         const decoder = new TextDecoder();
         let text = '';
         let bytes = 0;
+        let truncated = false;
 
-        while (bytes < 131072) {
+        while (bytes < MULTIPART_SCAN_LIMIT) {
             const { done, value } = await reader.read();
             if (done) break;
             bytes += value.byteLength;
             text += decoder.decode(value, { stream: true });
 
-            const match = /filename\*?=(?:UTF-8'')?"?([^";\r\n]+)"?/i.exec(text);
-            if (match) {
-                let name = match[1].trim();
-                try {
-                    name = decodeURIComponent(name);
-                } catch {
-                    // 保留原始文件名
-                }
-                return name;
+            if (bytes >= MULTIPART_SCAN_LIMIT) {
+                truncated = true;
             }
         }
-        return null;
+
+        const names = [];
+        const pattern = /filename\*?=(?:UTF-8'')?"?([^";\r\n]+)"?/gi;
+        let match;
+        while ((match = pattern.exec(text)) !== null) {
+            let name = match[1].trim();
+            try {
+                name = decodeURIComponent(name);
+            } catch {
+                // 保留原始文件名
+            }
+            names.push(name);
+        }
+
+        return { names, complete: !truncated };
     } catch {
-        return null;
+        return { names: [], complete: false };
     } finally {
         // 不要 await cancel：request.clone() 的另一个分支还没被消费，
         // 某些运行时里 await cancel 会一直等下去，导致整个上传挂起。
@@ -172,12 +186,20 @@ async function uploadSecurity(context) {
     let unknownFileName = false;
     if (!folder && !isChunkedRequest) {
         if (isMultipartRequest) {
-            const fileName = await readMultipartFileName(request);
-            if (fileName === null) {
+            const { names, complete } = await readMultipartFileNames(request);
+            if (names.length === 0) {
                 // 读不到文件名就无法判断会落到哪个目录：要求管理员，避免绕过备份目录保护
                 unknownFileName = true;
-            } else if (fileName.includes('/')) {
-                effectiveFolder = sanitizeUploadFolder(fileName.split('/').slice(0, -1).join('/'));
+            } else if (names.length > 1) {
+                // 上传处理器只认 formData.get('file')，出现多个 filename 说明第一个可能是诱饵。
+                // 非管理员一律拒绝（浏览器正常上传只会有 1 个 filename）。
+                if (admin) return context.next();
+                return new Response('Forbidden: multiple file fields are not allowed', { status: 403 });
+            } else if (!complete && !names[0].includes('/')) {
+                // 扫描窗口读满还没读完，且文件名看不出目录 —— 无法保证落盘目录安全
+                unknownFileName = true;
+            } else if (names[0].includes('/')) {
+                effectiveFolder = sanitizeUploadFolder(names[0].split('/').slice(0, -1).join('/'));
             }
         } else if (isHuggingFaceRequest) {
             // HuggingFace 的 JSON 上传接口把目录放在 uploadFolder / fullId 里
