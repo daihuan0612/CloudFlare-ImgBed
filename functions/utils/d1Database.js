@@ -83,6 +83,18 @@ D1Database.prototype.deleteFile = function(fileId) {
     return stmt.bind(fileId).run();
 };
 
+// D1 的 LIKE 模式最多 50 字节；按 Unicode 码点计算前缀范围，保持字面匹配并使用主键索引。
+function getPrefixUpperBound(prefix) {
+    const chars = Array.from(prefix);
+    while (chars.length) {
+        const last = chars.pop().codePointAt(0);
+        if (last < 0x10ffff) {
+            return chars.join('') + String.fromCodePoint(last === 0xd7ff ? 0xe000 : last + 1);
+        }
+    }
+    return null;
+}
+
 /**
  * 列出文件 (替代 KV.list)
  */
@@ -96,8 +108,17 @@ D1Database.prototype.listFiles = function(options) {
     var params = [];
     
     if (prefix) {
-        query += ' WHERE id LIKE ?';
-        params.push(prefix + '%');
+        query += ' WHERE id >= ?';
+        params.push(prefix);
+        const upper = getPrefixUpperBound(prefix);
+        if (upper !== null) {
+            query += ' AND id < ?';
+            params.push(upper);
+        } else {
+            // 前缀以 U+10FFFF 结尾时没有可用上界，退到 substr 精确比较，避免把其它前缀一起返回
+            query += ' AND substr(id, 1, length(?)) = ?';
+            params.push(prefix, prefix);
+        }
     }
     
     if (cursor) {
@@ -182,8 +203,17 @@ D1Database.prototype.listSettings = function(options) {
     var params = [];
     
     if (prefix) {
-        query += ' WHERE key LIKE ?';
-        params.push(prefix + '%');
+        query += ' WHERE key >= ?';
+        params.push(prefix);
+        const upper = getPrefixUpperBound(prefix);
+        if (upper !== null) {
+            query += ' AND key < ?';
+            params.push(upper);
+        } else {
+            // 前缀以 U+10FFFF 结尾时没有可用上界，退到 substr 精确比较，避免把其它前缀一起返回
+            query += ' AND substr(key, 1, length(?)) = ?';
+            params.push(prefix, prefix);
+        }
     }
     
     // 支持 cursor 分页（游标即 OFFSET）。原来既没有 cursor 也没有 list_complete，
