@@ -1,4 +1,4 @@
-import { S3Client, GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
+import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
 import { fetchSecurityConfig } from "../utils/sysConfig";
 import { isProtectedPrivateDir } from "../utils/publicAccess.js";
 import { TelegramAPI } from "../utils/storage/telegramAPI";
@@ -795,9 +795,7 @@ async function handleR2File(context, fileId, encodedFileName, fileType) {
         const range = request.headers.get('Range');
         let object;
 
-        if (request.method === 'HEAD') {
-            object = await R2DataBase.head(fileId);
-        } else if (range) {
+        if (range) {
             // 先取对象大小：后缀 Range（bytes=-N）和「end 超界按 RFC 截断」都得靠它
             const head = await R2DataBase.head(fileId);
             const totalSizeForRange = head ? head.size : undefined;
@@ -834,7 +832,6 @@ async function handleR2File(context, fileId, encodedFileName, fileType) {
         const headers = new Headers();
         object.writeHttpMetadata(headers);
         setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
-        headers.set('Content-Length', String(object.size));
 
         // 处理HEAD请求
         if (request.method === 'HEAD') {
@@ -972,7 +969,7 @@ async function handleS3FileViaAPI(context, metadata, encodedFileName, fileType) 
             commandParams.Range = range;
         }
 
-        const command = request.method === 'HEAD' ? new HeadObjectCommand(commandParams) : new GetObjectCommand(commandParams);
+        const command = new GetObjectCommand(commandParams);
         const response = await s3Client.send(command);
 
         // 设置响应头
@@ -980,7 +977,7 @@ async function handleS3FileViaAPI(context, metadata, encodedFileName, fileType) 
         setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
 
         // 设置Content-Length和Content-Range头
-        if (response.ContentLength != null) {
+        if (response.ContentLength) {
             headers.set('Content-Length', response.ContentLength.toString());
         }
 
