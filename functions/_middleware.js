@@ -1,6 +1,8 @@
 // 全局安全响应头 + 前端 CSP
 // 注意：/dav 和 /file 自己会设置更严格的 CSP（sandbox），这里不覆盖已有值。
 
+import { getFaviconRedirectLocation } from './utils/siteIcon.js';
+
 const APP_CSP = [
     "default-src 'self' https: data: blob:",
     // Vue 2 / vue-i18n 在运行时会用到 new Function，保留 unsafe-eval；仍然禁止内联脚本
@@ -34,16 +36,8 @@ function cloneHeaders(response) {
     return headers;
 }
 
-export async function onRequest(context) {
-    const response = await context.next();
-
-    // 旧运行时没有 getSetCookie，重建响应会把多条 Set-Cookie 合并坏；这类响应直接放过
-    if (response.headers.has('Set-Cookie') && typeof response.headers.getSetCookie !== 'function') {
-        return response;
-    }
-
+function withSecurityHeaders(response, url) {
     const headers = cloneHeaders(response);
-    const url = new URL(context.request.url);
 
     headers.set('X-Content-Type-Options', 'nosniff');
     headers.set('X-Frame-Options', 'SAMEORIGIN');
@@ -64,4 +58,40 @@ export async function onRequest(context) {
         statusText: response.statusText,
         headers,
     });
+}
+
+export async function onRequest(context) {
+    const url = new URL(context.request.url);
+
+    // /favicon.ico 是脚本抓取图标时的稳定入口：后台配置了 siteIcon 就 302 到它，不在这里代理图片。
+    if (url.pathname === '/favicon.ico') {
+        try {
+            // 仅 favicon 请求加载配置模块，其他静态资源不增加这份冷启动开销。
+            const { fetchPageConfig } = await import('./utils/sysConfig.js');
+            const location = getFaviconRedirectLocation(context.request, await fetchPageConfig(context.env));
+            if (location) {
+                const redirect = new Response(null, {
+                    status: 302,
+                    headers: {
+                        Location: location,
+                        'Cache-Control': 'public, max-age=300',
+                        // 原来的静态 /favicon.ico 可跨域读取，动态跳转保持同一个头。
+                        'Access-Control-Allow-Origin': '*',
+                    },
+                });
+                return withSecurityHeaders(redirect, url);
+            }
+        } catch (error) {
+            console.error('Failed to resolve configured favicon:', error);
+        }
+    }
+
+    const response = await context.next();
+
+    // 旧运行时没有 getSetCookie，重建响应会把多条 Set-Cookie 合并坏；这类响应直接放过
+    if (response.headers.has('Set-Cookie') && typeof response.headers.getSetCookie !== 'function') {
+        return response;
+    }
+
+    return withSecurityHeaders(response, url);
 }
